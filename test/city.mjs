@@ -137,7 +137,8 @@ if (!quick) {
   check(r.off, '扣空后跑步键变灰（锁死期）', log);
   // 走 6 秒回 6 秒，解锁，又能跑了
   await page.evaluate(() => { const m = window.__city, c = m.sim.ctl; c.mx = 0; c.mz = -1; m.loop.fastForward(6); });
-  await sleep(600);   // 等 HUD 刷新跑步键（0.1 秒一刷，无头下帧率低，读早了按钮还是灰的）
+  // 等跑步键真的恢复：HUD 刷新在 render 里（每帧 slow()），fastForward 只跑逻辑不渲染，无头下帧率低时固定睡 600 毫秒读到的还是旧的灰态；和角标那处一样改成等条件而不是等固定时间（2026-12-03 合并验证：此检查在慢机器上连续两次在 600ms 处读早，1500ms 处已恢复）。
+  await page.waitForFunction(`window.__city.sim.runReady() && !window.__city.hud.bRun.el.classList.contains('off')`, { timeout: 8000 }).catch(() => {});
   r = await runState();
   check(Math.abs(r.left - 6) < 1.5 && r.ready && !r.off, `走 6 秒回 6 秒预算，跑步键恢复（剩 ${r.left.toFixed(1)} 秒）`, log);
   await page.evaluate(() => { const m = window.__city, c = m.sim.ctl; m.sim.toggleRun(); m.loop.fastForward(1); });
@@ -239,6 +240,33 @@ if (!quick) {
         vv.dispatchEvent(new Event('scroll'));
         await sleep2(200);
         out.vvScroll = full();
+        // 斜坡收起（2026-12-01 第二轮根因）：工具栏动画约 300ms，innerHeight 从矮值
+        // 线性 ramp 回全高，事件只在开头触发一次——上一版只多读一帧，读到中间值就钉死
+        //（844 屏钉在 701px，143px 黑边）。fitViewport 必须每帧重读直到收敛。
+        {
+          let cur = shrink;
+          Object.defineProperty(window, 'innerHeight', { get: () => cur, configurable: true });
+          window.dispatchEvent(new Event('resize'));
+          vv.dispatchEvent(new Event('resize'));
+          const t0 = Date.now();
+          await new Promise((done) => {
+            const iv = setInterval(() => {
+              const p = Math.min(1, (Date.now() - t0) / 300);
+              cur = Math.round(shrink + (origH - shrink) * p);
+              if (p >= 1) { clearInterval(iv); done(); }
+            }, 16);
+          });
+          await sleep2(600);
+          out.rampSingle = full();
+        }
+        // 迟到值、无事件（2026-12-01 第二轮根因）：值在最后一波事件跑完后才变回全高，
+        // 之后再无任何事件——上一版 --app-h 永远钉在矮值。500ms 校对兜底必须自愈。
+        Object.defineProperty(window, 'innerHeight', { value: shrink, configurable: true });
+        window.dispatchEvent(new Event('resize'));
+        await sleep2(150);
+        Object.defineProperty(window, 'innerHeight', { value: origH, configurable: true });
+        await sleep2(700);
+        out.lateNoEvent = full();
         Object.defineProperty(window, 'innerHeight', ihDesc);   // 用存下的描述符恢复真 innerHeight
         window.dispatchEvent(new Event('resize'));
         await sleep2(150);
@@ -249,6 +277,8 @@ if (!quick) {
       check(collapse.shrunk, `${name} 模拟工具栏出现后 --app-h 跟着变矮`, log);
       check(collapse.vvResize, `${name} 工具栏收起（只触发 visualViewport resize）后画布恢复铺满`, log);
       check(collapse.vvScroll, `${name} 工具栏收起（只触发 visualViewport scroll）后画布恢复铺满`, log);
+      check(collapse.rampSingle, `${name} 工具栏斜坡收起（事件只在开头触发）后画布恢复铺满`, log);
+      check(collapse.lateNoEvent, `${name} 值在最后一波事件后才变、无事件时 500ms 内自愈画布铺满`, log);
       check(collapse.restored, `${name} 恢复真实 innerHeight 后画布仍铺满`, log);
     }
     // 出生全武器：数字键 1~6 直接切

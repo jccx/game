@@ -106,6 +106,12 @@ export function leaveNoticeDue(seen, name, now = Date.now()) {
  * 之后不再触发，--app-h 就钉死在工具栏出现时的矮值上，工具栏收起后底部露出底色。
  * visualViewport 的 resize/scroll 会跟着可视区域一起变，是真正漏掉的事件源，
  * 所以这里也听它；值仍读 window.innerHeight，visualViewport 只当触发器。
+ * 收敛与兜底（2026-12-01 第二轮根因）：上一版“多读一帧”不够——工具栏动画
+ * 约 300ms，事件只在动画开头触发、读到中间值就停了，--app-h 钉死在中间值上
+ * （无头复现：844 屏钉在 701px，143px 黑边，且再无任何事件能纠正它）。
+ * 所以变化后每帧重读、直到值连续 3 帧不变（1 秒封顶）；再加 ResizeObserver
+ * 看 <html> 盒子（innerHeight 就是布局视口高度，它一变盒子就变，与事件时序无关）
+ * 和每 500ms 一次校对——任何漏掉的事件最多半秒自愈。
  */
 export function fitViewport() {
   let cur = '';
@@ -113,8 +119,20 @@ export function fitViewport() {
     const v = Math.round(window.innerHeight) + 'px';
     if (v !== cur) { cur = v; document.documentElement.style.setProperty('--app-h', v); }
   };
-  // 每次触发后下一帧再读一次：动画中途读到的可能是中间值，多读一帧让它收敛到最终值。
-  const onChange = () => { set(); requestAnimationFrame(set); };
+  // 变化事件后每帧重读，直到值连续 3 帧不变或 1 秒封顶（工具栏动画约 300ms，一帧不够）。
+  let settleId = 0;
+  const settle = (deadline, stable) => {
+    const before = cur;
+    set();
+    if (cur !== before) stable = 0; else stable += 1;
+    if (stable < 3 && Date.now() < deadline) settleId = requestAnimationFrame(() => settle(deadline, stable));
+  };
+  const onChange = () => {
+    cancelAnimationFrame(settleId);
+    set();
+    const deadline = Date.now() + 1000;
+    settleId = requestAnimationFrame(() => settle(deadline, 0));
+  };
   set();
   window.addEventListener('resize', onChange);
   window.addEventListener('orientationchange', () => setTimeout(onChange, 150));
@@ -128,6 +146,14 @@ export function fitViewport() {
     window.visualViewport.addEventListener('resize', onChange);
     window.visualViewport.addEventListener('scroll', onChange);
   }
+  // 兜底 1：ResizeObserver 看 <html> 盒子——innerHeight 一变盒子就变，与事件时序无关。
+  // 写 --app-h 不改 html 盒子（只影响 fixed 的 .g-root），不会自触发。
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => onChange()).observe(document.documentElement);
+  }
+  // 兜底 2：每 500ms 校对一次。值在最后一波事件后才变、动画尾段无事件时最多半秒自愈；
+  // set() 只在值真的变了时才写 DOM，平时只是一次属性读取。
+  setInterval(set, 500);
 }
 
 /** 游戏页面通用：禁止双击缩放、长按菜单、文字选中、橡皮筋滚动；并让页面高度跟随可见区域 */
